@@ -184,3 +184,17 @@ def test_openapi_newer_than_tpex_does_not_touch_csv():
     with _Patched("1151215", "1151214", csv_date="1151214") as p:
         *_rest, src = B.fetch_daily()
     assert src == B.URLS["twse_day"] and p.text.calls == []
+
+
+def test_csv_with_unparseable_date_row_is_not_used():
+    # Codex 審查：1151332 是 7 碼但不是合法日期，正規化成 None；不能因為 _dates 忽略它就放行
+    bad = twse_csv("1151214") .replace('"1151214","1102"', '"1151332","1102"')
+
+    def fake(url, headers=None):
+        fake.calls.append(url)
+        return bad
+    fake.calls = []
+    with _Patched("1151211", "1151214", csv_date="1151214") as p:
+        B.http_text = fake
+        *_rest, dates, _bd, src = B.fetch_daily()
+    assert fake.calls and src == B.URLS["twse_day"] and dates == {"2026-12-11", "2026-12-14"}

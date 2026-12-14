@@ -114,7 +114,8 @@ def fetch_daily():
         except Exception as e:
             alt = {}
             print(f"tw_radar: 官網 CSV 備援失敗（{e}）")
-        if alt and _dates(alt) == {max(tp_d)}:
+        # 每一列都要有日期且等於上櫃最新日（解析不出日期的列也算不合格，不能被 _dates 忽略）
+        if alt and all(r.get("data_date") == max(tp_d) for r in alt.values()):
             print(f"tw_radar: 上市 openapi 日期 {sorted(tw_d)} 落後，改用官網 CSV（{max(tp_d)}，{len(alt)} 筆）")
             twse, twse_src = alt, URLS["twse_day_csv"]
         else:
