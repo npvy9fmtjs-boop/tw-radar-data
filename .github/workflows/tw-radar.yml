@@ -1,0 +1,77 @@
+# 台股中小股高週轉雷達（2026-12-14 由私人庫 auto-push 搬來：私人庫 Actions 額度用完，公開庫免費）
+# 收盤後全市場掃描（daily）＋ 盤中 MIS 候選池更新（intraday），產出根目錄 tw_radar.json。
+# 發佈方式：整個庫壓成單一 commit 強制覆蓋 main，不累積 JSON 歷史。
+name: tw-radar
+
+on:
+  schedule:
+    # 收盤後 daily：台北 14:35、16:30、18:00、20:30（UTC 06:35、08:30、10:00、12:30），週一至週五
+    - cron: "35 6 * * 1-5"
+    - cron: "30 8 * * 1-5"
+    - cron: "0 10 * * 1-5"
+    - cron: "30 12 * * 1-5"
+    # 週六台北 08:00 補上週五收盤
+    - cron: "0 0 * * 6"
+    # 盤中 intraday：台北 09:00–13:59（UTC 01:00–05:59），每 15 分鐘，週一至週五
+    - cron: "*/15 1-5 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "daily 或 intraday"
+        required: true
+        default: "daily"
+        type: choice
+        options: [daily, intraday]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tw-radar
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 測試（失敗即中止，不發佈）
+        run: python tests/run_tests.py
+
+      - name: 決定模式
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ github.event.inputs.mode }}" >> "$GITHUB_OUTPUT"
+          else
+            case "${{ github.event.schedule }}" in
+              "35 6 * * 1-5"|"30 8 * * 1-5"|"0 10 * * 1-5"|"30 12 * * 1-5"|"0 0 * * 6") echo "value=daily" >> "$GITHUB_OUTPUT" ;;
+              *) echo "value=intraday" >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
+
+      - name: 掃描並產出 tw_radar.json（盤中模式以上一版為候選池）
+        run: |
+          if [ -f tw_radar.json ]; then cp tw_radar.json "$RUNNER_TEMP/tw_radar.json"; else echo "尚無上一版"; fi
+          python scripts/build_tw_radar.py --mode "${{ steps.mode.outputs.value }}" --out "$RUNNER_TEMP/tw_radar.json"
+
+      - name: 發佈（單一 commit 強制覆蓋）
+        run: |
+          python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d.get('top40'),list) and d['top40'] and d.get('schema_version')" "$RUNNER_TEMP/tw_radar.json"
+          cp "$RUNNER_TEMP/tw_radar.json" tw_radar.json
+          git config user.name tw-radar-bot
+          git config user.email tw-radar-bot@users.noreply.github.com
+          git checkout -q --orphan pub
+          git add -A
+          git commit -q -m "tw-radar ${{ steps.mode.outputs.value }} $(date -u +%FT%TZ)"
+          for i in 1 2 3 4 5; do
+            git push -q -f origin pub:main && { echo "published on attempt $i"; exit 0; }
+            echo "push attempt $i failed"; sleep $((i * 5))
+          done
+          exit 1
