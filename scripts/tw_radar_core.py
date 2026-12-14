@@ -120,6 +120,30 @@ def normalize_twse_day(rows):
     return out
 
 
+# 證交所官網 STOCK_DAY_ALL CSV 的中文表頭 → openapi 欄位名（兩者內容相同，官網通常比 openapi 早更新）
+TWSE_CSV_HEADERS = {"日期": "Date", "證券代號": "Code", "證券名稱": "Name", "成交股數": "TradeVolume",
+                    "成交金額": "TradeValue", "開盤價": "OpeningPrice", "最高價": "HighestPrice",
+                    "最低價": "LowestPrice", "收盤價": "ClosingPrice", "漲跌價差": "Change",
+                    "成交筆數": "Transaction"}
+
+
+def parse_twse_day_csv(text):
+    """官網 CSV → openapi 格式的 list[dict]；表頭不對回 []；欄數不符或日期不是 7 碼民國日的列（說明列）略過。"""
+    import csv
+    import io
+    reader = csv.reader(io.StringIO((text or "").lstrip("\ufeff")))
+    header = next(reader, None)
+    if not header or [h.strip() for h in header] != list(TWSE_CSV_HEADERS):
+        return []
+    keys = list(TWSE_CSV_HEADERS.values())
+    out = []
+    for row in reader:
+        if len(row) != len(keys) or not re.fullmatch(r"\d{7}", row[0].strip()):
+            continue
+        out.append({k: v.strip() for k, v in zip(keys, row)})
+    return out
+
+
 def date_breakdown(day):
     """依市場統計資料日期筆數：{'上市': {'2026-12-11': 1399}, '上櫃': {...}}；沒有日期記為 '缺日期'。"""
     out = {}

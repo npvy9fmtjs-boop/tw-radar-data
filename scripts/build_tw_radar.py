@@ -21,6 +21,8 @@ import tw_radar_core as C  # noqa: E402
 
 URLS = {
     "twse_day": "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
+    # 同一份表的官網 CSV：openapi 常延遲到隔天（2026-12-14 21:35 openapi 仍是 12-11、官網已是 12-14）
+    "twse_day_csv": "https://www.twse.com.tw/exchangeReport/STOCK_DAY_ALL?response=open_data",
     "twse_shares": "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
     "tpex_day": "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
     "tpex_shares": "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
@@ -48,6 +50,23 @@ def http_json(url, headers=None):
             last = e
             time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"fetch failed after {RETRIES} tries: {url[:80]} ({last})")
+
+
+def http_text(url, headers=None):
+    last = None
+    for attempt in range(RETRIES):
+        try:
+            req = urllib.request.Request(url, headers={**UA, "Accept": "text/csv,*/*", **(headers or {})})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as res:
+                return res.read().decode("utf-8-sig")
+        except Exception as e:
+            last = e
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"fetch failed after {RETRIES} tries: {url[:80]} ({last})")
+
+
+def _dates(day):
+    return {d["data_date"] for d in day.values() if d.get("data_date")}
 
 
 def mis_query(ex_ch):
@@ -83,14 +102,28 @@ def fetch_official_indices(data_date):
 
 
 def fetch_daily():
-    twse_day = http_json(URLS["twse_day"])
-    tpex_day = http_json(URLS["tpex_day"])
+    """回傳 (day, shares, idx, dates, breakdown, 上市來源網址)。
+    上市 openapi 的日期落後上櫃時，改抓官網 CSV；官網日期必須「單一且等於上櫃最新日」才採用，否則維持原狀讓日期檢查擋下。"""
+    twse = C.normalize_twse_day(http_json(URLS["twse_day"]))
+    tpex = C.normalize_tpex_day(http_json(URLS["tpex_day"]))
+    twse_src = URLS["twse_day"]
+    tw_d, tp_d = _dates(twse), _dates(tpex)
+    if tp_d and tw_d != tp_d and (not tw_d or max(tw_d) < max(tp_d)):
+        try:
+            alt = C.normalize_twse_day(C.parse_twse_day_csv(http_text(URLS["twse_day_csv"])))
+        except Exception as e:
+            alt = {}
+            print(f"tw_radar: 官網 CSV 備援失敗（{e}）")
+        if alt and _dates(alt) == {max(tp_d)}:
+            print(f"tw_radar: 上市 openapi 日期 {sorted(tw_d)} 落後，改用官網 CSV（{max(tp_d)}，{len(alt)} 筆）")
+            twse, twse_src = alt, URLS["twse_day_csv"]
+        else:
+            print(f"tw_radar: 官網 CSV 日期 {sorted(_dates(alt))} 不等於上櫃 {max(tp_d)}，不採用")
     twse_sh = http_json(URLS["twse_shares"])
     tpex_sh = http_json(URLS["tpex_shares"])
-    day = {**C.normalize_twse_day(twse_day), **C.normalize_tpex_day(tpex_day)}
+    day = {**twse, **tpex}
     shares = {**C.normalize_twse_shares(twse_sh), **C.normalize_tpex_shares(tpex_sh)}
-    dates = {d["data_date"] for d in day.values() if d.get("data_date")}
-    return day, shares, fetch_indices(), dates, C.date_breakdown(day)
+    return day, shares, fetch_indices(), _dates(day), C.date_breakdown(day), twse_src
 
 
 def write_step_summary(text):
@@ -146,7 +179,7 @@ def payload_for(rows, idx, mode, data_date, is_live, quote_time, sources, status
 
 
 def run_daily(out):
-    day, shares, idx, dates, breakdown = fetch_daily()
+    day, shares, idx, dates, breakdown, twse_src = fetch_daily()
     detail = C.format_date_breakdown(breakdown)
     print(f"tw_radar: 來源日期 {detail}")
     if len(dates) != 1:
@@ -158,7 +191,7 @@ def run_daily(out):
     rows, skipped = C.build_universe(day, shares)
     if not rows:
         raise RuntimeError("全市場解析結果為空，拒絕覆寫")
-    sources = {"twse_day": URLS["twse_day"], "tpex_day": URLS["tpex_day"],
+    sources = {"twse_day": twse_src, "tpex_day": URLS["tpex_day"],
                "twse_shares": URLS["twse_shares"], "tpex_shares": URLS["tpex_shares"],
                "skipped_no_shares_or_invalid": skipped}
     payload = payload_for(rows, idx, "daily", data_date, False, None, sources, "ok")

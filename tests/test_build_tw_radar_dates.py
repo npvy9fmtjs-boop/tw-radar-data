@@ -45,14 +45,36 @@ def _fake_http(twse_date, tpex_date):
     return fake
 
 
+def twse_csv(date, n=2, bom=True):
+    """證交所官網 STOCK_DAY_ALL 的 CSV（和 openapi 同欄位，中文表頭；尾端可能有說明列）。"""
+    head = "日期,證券代號,證券名稱,成交股數,成交金額,開盤價,最高價,最低價,收盤價,漲跌價差,成交筆數"
+    rows = [f'"{date}","{1101 + i}","上市{i}","5000000","150000000","29","31","29","30","0.5000","100"'
+            for i in range(n)]
+    return ("\ufeff" if bom else "") + "\n".join([head] + rows + ['"說明：本資料由證交所提供"', ""])
+
+
+def _fake_text(csv_date):
+    calls = []
+
+    def fake(url, headers=None):
+        calls.append(url)
+        if csv_date is None:
+            raise RuntimeError("fetch failed")
+        return twse_csv(csv_date)
+    fake.calls = calls
+    return fake
+
+
 class _Patched:
-    """不靠 pytest 的 monkeypatch（run_tests.py 也能跑）：暫換 http_json、fetch_indices 與環境變數。"""
-    def __init__(self, twse_date, tpex_date, summary=None):
+    """不靠 pytest 的 monkeypatch（run_tests.py 也能跑）：暫換 http_json、http_text、fetch_indices 與環境變數。
+    csv_date=None：官網備援抓取失敗。"""
+    def __init__(self, twse_date, tpex_date, summary=None, csv_date=None):
         self.args, self.summary = (twse_date, tpex_date), summary
+        self.text = _fake_text(csv_date)
 
     def __enter__(self):
-        self.saved = (B.http_json, B.fetch_indices, os.environ.get("GITHUB_STEP_SUMMARY"))
-        B.http_json, B.fetch_indices = _fake_http(*self.args), (lambda: {})
+        self.saved = (B.http_json, B.http_text, B.fetch_indices, os.environ.get("GITHUB_STEP_SUMMARY"))
+        B.http_json, B.http_text, B.fetch_indices = _fake_http(*self.args), self.text, (lambda: {})
         if self.summary:
             os.environ["GITHUB_STEP_SUMMARY"] = self.summary
         else:
@@ -60,7 +82,7 @@ class _Patched:
         return self
 
     def __exit__(self, *exc):
-        B.http_json, B.fetch_indices, env = self.saved
+        B.http_json, B.http_text, B.fetch_indices, env = self.saved
         if env is None:
             os.environ.pop("GITHUB_STEP_SUMMARY", None)
         else:
@@ -97,3 +119,68 @@ def test_run_daily_same_date_passes_the_date_check():
         msg = _run_expect_error(os.path.join(d, "x.json"))
     assert "來源日期不一致" not in msg
     assert "全市場解析結果為空" in msg, msg
+
+
+def test_parse_twse_day_csv_maps_headers_skips_notes_and_bom():
+    rows = C.parse_twse_day_csv(twse_csv("1151214", n=3))
+    assert len(rows) == 3
+    assert rows[0]["Date"] == "1151214" and rows[0]["Code"] == "1101" and rows[0]["ClosingPrice"] == "30"
+    day = C.normalize_twse_day(rows)
+    assert day["1101"]["data_date"] == "2026-12-14" and day["1101"]["volume_shares"] == 5000000
+    assert C.parse_twse_day_csv(twse_csv("1151214", bom=False)) == C.parse_twse_day_csv(twse_csv("1151214"))
+
+
+def test_parse_twse_day_csv_rejects_unknown_header():
+    assert C.parse_twse_day_csv("a,b,c\n1,2,3\n") == []
+    assert C.parse_twse_day_csv("") == []
+
+
+def test_openapi_stale_uses_official_csv_when_it_matches_tpex():
+    with _Patched("1151211", "1151214", csv_date="1151214") as p:
+        day, _sh, _idx, dates, bd, src = B.fetch_daily()
+    assert dates == {"2026-12-14"}, bd
+    assert src == B.URLS["twse_day_csv"] and p.text.calls == [B.URLS["twse_day_csv"]]
+    assert bd["上市"] == {"2026-12-14": 2}
+
+
+def test_openapi_fresh_does_not_touch_csv():
+    with _Patched("1151214", "1151214", csv_date="1151214") as p:
+        *_rest, src = B.fetch_daily()
+    assert src == B.URLS["twse_day"] and p.text.calls == []
+
+
+def test_csv_also_stale_still_fails_and_keeps_old_file():
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "tw_radar.json")
+        with open(out, "w", encoding="utf-8") as f:
+            f.write('{"old": true}')
+        with _Patched("1151211", "1151214", csv_date="1151211"):
+            msg = _run_expect_error(out)
+        assert "來源日期不一致" in msg and "上市={2026-12-11:2}" in msg, msg
+        with open(out, encoding="utf-8") as f:
+            assert json.load(f) == {"old": True}
+
+
+def test_csv_newer_than_tpex_is_not_used():
+    # 官網比櫃買還新也不採用（只拿來補上市落後），日期檢查照樣擋
+    with _Patched("1151211", "1151214", csv_date="1151215"):
+        *_rest, dates, _bd, src = B.fetch_daily()
+    assert src == B.URLS["twse_day"] and dates == {"2026-12-11", "2026-12-14"}
+
+
+def test_csv_fetch_error_falls_back_to_original_mismatch():
+    with tempfile.TemporaryDirectory() as d, _Patched("1151211", "1151214", csv_date=None):
+        msg = _run_expect_error(os.path.join(d, "x.json"))
+    assert "來源日期不一致" in msg, msg
+
+
+def test_run_daily_with_csv_passes_the_date_check():
+    with tempfile.TemporaryDirectory() as d, _Patched("1151211", "1151214", csv_date="1151214"):
+        msg = _run_expect_error(os.path.join(d, "x.json"))
+    assert "來源日期不一致" not in msg and "全市場解析結果為空" in msg, msg
+
+
+def test_openapi_newer_than_tpex_does_not_touch_csv():
+    with _Patched("1151215", "1151214", csv_date="1151214") as p:
+        *_rest, src = B.fetch_daily()
+    assert src == B.URLS["twse_day"] and p.text.calls == []
